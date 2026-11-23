@@ -687,3 +687,224 @@ def plot_outliers(scores, pca, flags, pcs=("PC1", "PC2"), palette=None):
         sns.despine(ax=ax)
         fig.tight_layout()
     return fig
+
+
+# =====================================================
+# 7. K-MEANS CLUSTERS AND CHI-SQUARED
+# =====================================================
+
+def kmeans_clusters(scores, columns, k=2, seed=0, k_range=range(2, 7)):
+    """K-means on the given columns (e.g. the meaningful PC scores).
+
+    Clusters are renumbered 1..k by increasing mean of the first column
+    (PC1), so the numbering is stable between reruns and datasets.
+    Returns (labels, silhouette): `labels` = Series of "C1".."Ck" (index of
+    scores, ordered categorical), `silhouette` = mean silhouette score for
+    each k in k_range (higher = better separated clusters; < 0.25 means no
+    real cluster structure).
+    """
+    from sklearn.cluster import KMeans
+    from sklearn.metrics import silhouette_score
+
+    X = scores[list(columns)].to_numpy()
+    sample = min(len(X), 5000)   # silhouette is O(n^2): subsample large data
+
+    def _fit(n):
+        return KMeans(n_clusters=n, n_init=50, random_state=seed).fit(X)
+
+    sil = {}
+    for n in sorted(set(k_range) | {k}):
+        if 2 <= n < len(X):
+            sil[n] = silhouette_score(X, _fit(n).labels_, sample_size=sample, random_state=seed)
+    silhouette = pd.Series(sil, name="silhouette").rename_axis("k")
+
+    km = _fit(k)
+    order = np.argsort(km.cluster_centers_[:, 0])          # by first column (PC1)
+    rank = np.empty(k, dtype=int)
+    rank[order] = np.arange(k)
+    names = [f"C{i + 1}" for i in range(k)]
+    labels = pd.Series(pd.Categorical([names[r] for r in rank[km.labels_]], categories=names),
+                       index=scores.index, name="cluster")
+    return labels, silhouette
+
+
+def cluster_profile(Z, labels):
+    """Mean z-score of every feature in each cluster (features x clusters):
+    what distinguishes the clusters, in the original features."""
+    return Z.groupby(labels, observed=True).mean().T
+
+
+def cluster_counts(scores, cluster="cluster", by="condition"):
+    """Cells per `by` group and cluster: (counts, row percentages)."""
+    counts = pd.crosstab(scores[by], scores[cluster])
+    pct = counts.div(counts.sum(axis=1), axis=0) * 100
+    counts["total"] = counts.sum(axis=1)
+    return counts, pct
+
+
+def _chi2(table):
+    """Chi-squared test of independence on a contingency table (2D array)."""
+    table = np.asarray(table, dtype=float)
+    table = table[table.sum(axis=1) > 0][:, table.sum(axis=0) > 0]
+    if min(table.shape) < 2:
+        return dict(chi2=np.nan, dof=0, p=np.nan, cramers_v=np.nan, min_expected=np.nan,
+                    p_fisher=np.nan)
+    chi2, p, dof, expected = stats.chi2_contingency(table, correction=False)
+    n = table.sum()
+    v = np.sqrt(chi2 / (n * (min(table.shape) - 1)))
+    p_fisher = stats.fisher_exact(table)[1] if table.shape == (2, 2) else np.nan
+    return dict(chi2=chi2, dof=dof, p=p, cramers_v=v, min_expected=expected.min(),
+                p_fisher=p_fisher)
+
+
+def chi_squared_tests(scores, pairs, cluster="cluster"):
+    """Chi-squared test of condition x cluster: overall (all conditions) and
+    for each (condition, baseline) pair, with BH q-values over the pairs.
+
+    Every cell is an observation, so with several replicates per condition
+    this is a cell-level (descriptive) test. Cramér's V is the effect size
+    (0.1 small, 0.3 medium, 0.5 large). With a 2 x 2 table, Fisher's exact
+    p is also given; use it when `min_expected` < 5.
+    """
+    rows = []
+    conds = list(scores["condition"].cat.categories)
+    if len(conds) > 2:
+        rows.append({"comparison": "all conditions",
+                     **_chi2(pd.crosstab(scores["condition"], scores[cluster]))})
+    for cond, base in pairs:
+        g = scores[scores["condition"].isin([cond, base])]
+        tab = pd.crosstab(g["condition"].astype(str), g[cluster])
+        rows.append({"comparison": f"{cond} vs {base}", "condition": cond, "baseline": base,
+                     **_chi2(tab)})
+    res = pd.DataFrame(rows)
+    pair = res["baseline"].notna() if "baseline" in res else pd.Series(False, index=res.index)
+    res["q"] = np.nan
+    ok = pair & res["p"].notna()
+    if ok.any():
+        res.loc[ok, "q"] = multipletests(res.loc[ok, "p"], method="fdr_bh")[1]
+    res["sig"] = res["q"].where(pair, res["p"]).map(stars)
+    return res
+
+
+def chi_squared_residuals(scores, cluster="cluster"):
+    """Adjusted standardised residuals of the condition x cluster table.
+    |value| > 2 marks the cells (condition, cluster) that drive a significant
+    chi-squared: positive = more cells than expected, negative = fewer."""
+    obs = pd.crosstab(scores["condition"], scores[cluster]).astype(float)
+    n = obs.to_numpy().sum()
+    r = obs.sum(axis=1).to_numpy()[:, None] / n
+    c = obs.sum(axis=0).to_numpy()[None, :] / n
+    exp = n * r * c
+    return (obs - exp) / np.sqrt(exp * (1 - r) * (1 - c))
+
+
+def cluster_fraction_tests(scores, pairs, cluster="cluster"):
+    """Replicate-level test: % of cells in each cluster per replicate, then
+    Welch's t-test of these percentages between conditions (needs >= 2
+    replicates per condition). BH q-values over all pairs x clusters."""
+    frac = (pd.crosstab([scores["condition"], scores["replicate"]], scores[cluster],
+                        normalize="index") * 100)
+    rows = []
+    for cond, base in pairs:
+        for cl in frac.columns:
+            a = frac.loc[cond, cl] if cond in frac.index.get_level_values(0) else pd.Series(dtype=float)
+            b = frac.loc[base, cl] if base in frac.index.get_level_values(0) else pd.Series(dtype=float)
+            p = stats.ttest_ind(a, b, equal_var=False).pvalue if min(len(a), len(b)) >= 2 else np.nan
+            rows.append({"cluster": cl, "condition": cond, "baseline": base,
+                         "n_rep": len(a), "n_rep_baseline": len(b),
+                         "pct_mean": a.mean(), "pct_mean_baseline": b.mean(),
+                         "difference_pct": a.mean() - b.mean(), "p_replicates": p})
+    res = pd.DataFrame(rows)
+    res["q_replicates"] = np.nan
+    ok = res["p_replicates"].notna()
+    if ok.any():
+        res.loc[ok, "q_replicates"] = multipletests(res.loc[ok, "p_replicates"], method="fdr_bh")[1]
+    return frac, res
+
+
+def cluster_palette(clusters):
+    """Colour per cluster (distinct from the condition colours)."""
+    return dict(zip(clusters, sns.color_palette("Set2", len(clusters))))
+
+
+def plot_clusters(scores, pca, cluster="cluster", pcs=("PC1", "PC2"), palette=None):
+    """Left: cells coloured by cluster. Right: one panel per condition, cells
+    coloured by cluster, to see how each condition fills the clusters."""
+    a, b = pcs
+    clusters = list(scores[cluster].cat.categories)
+    cpal = cluster_palette(clusters)
+    conditions = list(scores["condition"].cat.categories)
+    var = pca.explained_variance_ratio_ * 100
+    n = len(conditions) + 1
+    with plt.rc_context({**STYLE, "axes.grid.axis": "both"}):
+        fig, axes = plt.subplots(1, n, figsize=(3.6 * n, 3.6), sharex=True, sharey=True,
+                                 squeeze=False)
+        axes = axes[0]
+        panels = [("All cells", scores)] + [(str(c), scores[scores["condition"] == c])
+                                            for c in conditions]
+        for ax, (title, g) in zip(axes, panels):
+            for cl in clusters:
+                h = g[g[cluster] == cl]
+                ax.scatter(h[a], h[b], s=10, color=cpal[cl], alpha=0.55, linewidths=0,
+                           label=f"{cl} (n = {len(h)})")
+            centres = scores.groupby(cluster, observed=True)[[a, b]].mean()
+            for cl, r in centres.iterrows():
+                ax.scatter(r[a], r[b], marker="X", s=110, color=cpal[cl], edgecolor="black",
+                           linewidths=1, zorder=5)
+            color = palette.get(title, "#111111") if palette and title in palette else "#111111"
+            ax.set_title(f"{title}  (n = {len(g)})", color=color, pad=8)
+            ax.set_xlabel(f"{a} ({var[int(a[2:]) - 1]:.1f}%)")
+            ax.legend(frameon=False, fontsize=8, loc="best", markerscale=1.5)
+            sns.despine(ax=ax)
+        axes[0].set_ylabel(f"{b} ({var[int(b[2:]) - 1]:.1f}%)")
+        fig.suptitle("K-means clusters in PCA space (X = cluster centre)", fontweight="bold")
+        fig.tight_layout()
+    return fig
+
+
+def plot_cluster_composition(scores, cluster="cluster", chi=None, frac=None):
+    """Stacked bars: % of cells in each cluster, per condition (left) and, if
+    there are several replicates, per replicate (right). Chi-squared stars
+    (vs the baseline) are written above the condition bars."""
+    clusters = list(scores[cluster].cat.categories)
+    cpal = cluster_palette(clusters)
+    counts, pct = cluster_counts(scores, cluster)
+    show_rep = frac is not None and scores.groupby("condition", observed=True)["replicate"].nunique().max() > 1
+    with plt.rc_context(STYLE):
+        widths = [max(2.2, 0.9 * len(pct))] + ([max(3, 0.45 * len(frac))] if show_rep else [])
+        fig, axes = plt.subplots(1, len(widths), figsize=(sum(widths) + 2.4, 4.2),
+                                 gridspec_kw={"width_ratios": widths}, squeeze=False)
+        axes = axes[0]
+
+        def _stack(ax, table, labels):
+            bottom = np.zeros(len(table))
+            x = np.arange(len(table))
+            for cl in clusters:
+                v = table[cl].to_numpy()
+                ax.bar(x, v, bottom=bottom, color=cpal[cl], edgecolor="white", width=0.7, label=cl)
+                for xi, (b0, vi) in enumerate(zip(bottom, v)):
+                    if vi >= 6:
+                        ax.text(xi, b0 + vi / 2, f"{vi:.0f}%", ha="center", va="center", fontsize=8)
+                bottom += v
+            ax.set_xticks(x)
+            ax.set_xticklabels(labels, rotation=0 if len(x) <= 4 else 45,
+                               ha="center" if len(x) <= 4 else "right")
+            ax.set_ylim(0, 112)
+            ax.set_ylabel("% of cells")
+            sns.despine(ax=ax)
+
+        _stack(axes[0], pct, [f"{c}\nn = {counts.loc[c, 'total']}" for c in pct.index])
+        axes[0].set_title("Cells per cluster", pad=8)
+        if chi is not None and "condition" in chi:
+            pos = {c: i for i, c in enumerate(pct.index.astype(str))}
+            for r in chi.dropna(subset=["condition"]).itertuples():
+                if r.condition in pos:
+                    style = NS_STYLE if r.sig == "ns" else STAR_STYLE
+                    axes[0].text(pos[r.condition], 104, r.sig, ha="center", va="center", **style)
+        if show_rep:
+            labels = [f"{c}\n{r}" for c, r in frac.index]
+            _stack(axes[1], frac, labels)
+            axes[1].set_title("Per replicate", pad=8)
+        axes[-1].legend(title="cluster", frameon=False, loc="upper left", bbox_to_anchor=(1.01, 1))
+        fig.tight_layout()
+    return fig
