@@ -3,11 +3,11 @@
 # All keys are required; unknown keys are rejected to catch typos.
 
 # Number of Gaussian components fitted to the pixel intensities.
-n_components = 3
+n_components = 4
 
 # Components used as foci signal, numbered 1..n_components in order of
 # increasing mean intensity (e.g. [4] = brightest only, [3, 4] = two brightest).
-signal_components = [3]
+signal_components = [4]
 
 # A pixel is foci if its summed probability of the signal components >= this value. Range (0, 1].
 probability_threshold = 0.5
