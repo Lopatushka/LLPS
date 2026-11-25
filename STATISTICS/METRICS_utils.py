@@ -183,7 +183,14 @@ def compare_metrics(df, metrics, pairs, n_boot=1000, seed=0):
                    condition). The test to use for conclusions.
     p_cells      : Mann-Whitney U on all cells (descriptive: cells of one
                    replicate are not independent).
-    q_*          : Benjamini-Hochberg FDR over all metrics x comparisons.
+    p_dunnett    : Dunnett's test on replicate medians, every condition vs the
+                   shared baseline (only when all pairs have the same baseline,
+                   i.e. COMPARISONS = "vs_reference"). Already corrected for the
+                   comparisons within a metric (family-wise error).
+    q_*          : Benjamini-Hochberg FDR over all metrics x comparisons
+                   (for q_dunnett: BH over metrics of the Dunnett-adjusted p).
+    p_dunnett_cells : Dunnett's test on all cells (descriptive, like p_cells);
+                   usable with a single replicate.
     """
     rows = []
     for metric in metrics:
@@ -219,13 +226,49 @@ def compare_metrics(df, metrics, pairs, n_boot=1000, seed=0):
             rows.append(row)
 
     res = pd.DataFrame(rows)
-    for p in ("p_replicates", "p_cells"):
+    res["p_dunnett"] = dunnett_vs_reference(df, res, pairs, level="replicates")
+    res["p_dunnett_cells"] = dunnett_vs_reference(df, res, pairs, level="cells")
+    for p in ("p_replicates", "p_cells", "p_dunnett", "p_dunnett_cells"):
         q = p.replace("p_", "q_")
         res[q] = np.nan
         ok = res[p].notna()
         if ok.any():
             res.loc[ok, q] = multipletests(res.loc[ok, p], method="fdr_bh")[1]
     return res
+
+
+def dunnett_vs_reference(df, res, pairs, level="replicates"):
+    """Dunnett-adjusted p-values for the rows of `res` (compare_metrics output).
+
+    Dunnett's test compares every condition with one control, using the pooled
+    variance of all groups, and controls the family-wise error over those
+    comparisons. level="replicates" runs it on replicate medians (every
+    condition needs >= 2 replicates); level="cells" runs it on all cells
+    (descriptive: cells are not independent). Returns NaN where it cannot run:
+    the pairs don't share one baseline ("all_pairs" / custom list), or too few
+    values.
+    """
+    p = pd.Series(np.nan, index=res.index)
+    baselines = {b for _, b in pairs}
+    if res.empty or len(baselines) != 1:
+        return p
+    ref = baselines.pop()
+    for metric, rows in res.groupby("metric", sort=False):
+        if level == "cells":
+            medians = {c: df.loc[df["condition"] == c, metric].dropna().to_numpy(float)
+                       for c in [ref, *rows["condition"]]}
+        else:
+            medians = {c: np.array([np.median(r) for r in _replicate_arrays(df, c, metric)])
+                       for c in [ref, *rows["condition"]]}
+        tested = [i for i, c in rows["condition"].items() if len(medians[c]) >= 2]
+        if len(medians[ref]) < 2 or not tested:
+            continue
+        samples = [medians[rows.at[i, "condition"]] for i in tested]
+        if np.ptp(np.concatenate(samples + [medians[ref]])) == 0:
+            continue  # all medians identical: test undefined
+        out = stats.dunnett(*samples, control=medians[ref])
+        p.loc[tested] = out.pvalue
+    return p
 
 
 def omnibus_tests(df, metrics):
@@ -254,6 +297,19 @@ def omnibus_tests(df, metrics):
         if ok.any():
             res.loc[ok, p.replace("p_", "q_")] = multipletests(res.loc[ok, p], method="fdr_bh")[1]
     return res
+
+
+TEST_CAPTIONS = {
+    "q_replicates": "Welch t-test on replicate medians, BH-corrected",
+    "q_cells": "Mann–Whitney U on cells, BH-corrected (descriptive)",
+    "q_dunnett": "Dunnett's test vs reference on replicate medians, BH over metrics",
+    "q_dunnett_cells": "Dunnett's test vs reference on cells, BH over metrics (descriptive)",
+}
+
+
+def test_caption(q_col):
+    """One-line description of the test behind a q-value column."""
+    return TEST_CAPTIONS.get(q_col, q_col)
 
 
 def stars(q):
@@ -536,10 +592,14 @@ def plot_superplots(df, metrics, labels=None, log_metrics=(), ncols=4,
             fig.legend(handles=handles, loc="upper center", ncol=min(len(handles), 8),
                        bbox_to_anchor=(0.5, 1 - (title_h - 0.02) / fig_h), frameon=False,
                        handletextpad=0.3, columnspacing=1.2, borderaxespad=0)
-        fig.tight_layout(rect=(0, 0, 1, 1 - band / fig_h), w_pad=1.5, h_pad=1.5)
+        foot = 0.3 if results is not None else 0.0
+        fig.tight_layout(rect=(0, foot / fig_h, 1, 1 - band / fig_h), w_pad=1.5, h_pad=1.5)
         for ax in axes.flat:
             if hasattr(ax, "_brackets"):
                 _draw_brackets(*ax._brackets)
+        if results is not None:
+            fig.text(0.5, 0.04 / fig_h, f"* q < 0.05, ** q < 0.01, *** q < 0.001  ·  {test_caption(q_col)}",
+                     ha="center", va="bottom", fontsize=8, color="#555555")
     return fig
 
 
@@ -620,8 +680,7 @@ def plot_pairwise_matrices(results, metrics=None, conditions=None, q_col="q_repl
             cb = fig.colorbar(im, cax=cax)
             cb.set_label("Cliff's δ (row vs column)", fontsize=8)
             cb.outline.set_visible(False)
-        level = "replicate" if q_col == "q_replicates" else "cell"
-        fig.text(0.5, 0.995, f"All pairwise comparisons  ·  stars: {level}-level q-value",
+        fig.text(0.5, 0.995, f"All pairwise comparisons  ·  stars: {test_caption(q_col)}",
                  ha="center", va="top", fontsize=13, fontweight="bold")
     return fig
 
@@ -661,8 +720,7 @@ def plot_effect_heatmap(results, q_col="q_replicates", metrics=None, names=None)
         ax.tick_params(length=0)
         ax.set_xlabel("")
         ax.set_ylabel("")
-        level = "replicate" if q_col == "q_replicates" else "cell"
-        ax.set_title(f"Effect size  ·  stars: {level}-level q-value", pad=10)
+        ax.set_title(f"Effect size  ·  stars: {test_caption(q_col)}", pad=10)
         fig.tight_layout()
     return fig
 
