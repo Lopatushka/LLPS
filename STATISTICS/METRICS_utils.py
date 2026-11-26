@@ -299,11 +299,145 @@ def omnibus_tests(df, metrics):
     return res
 
 
+P_ADJUST_NAMES = {
+    "holm": "Holm", "bonferroni": "Bonferroni", "fdr_bh": "Benjamini–Hochberg",
+    "fdr_by": "Benjamini–Yekutieli", "sidak": "Šidák", "holm-sidak": "Holm–Šidák",
+}
+
+
+def _adjust(p, method):
+    """Corrected p-values for a Series of p-values; NaN stays NaN."""
+    out = pd.Series(np.nan, index=p.index)
+    ok = p.notna()
+    if ok.any():
+        out[ok] = multipletests(p[ok], method=method)[1]
+    return out
+
+
+def anova_tests(df, metrics, p_adjust="fdr_bh"):
+    """One-way ANOVA on cells: does any condition differ? One row per metric.
+
+    Conditions with fewer than 2 values for the metric are left out.
+    p_anova_adj: p-values corrected over the metrics with `p_adjust`
+    (a statsmodels multipletests method).
+    """
+    rows = []
+    for metric in metrics:
+        if metric not in df.columns:
+            warnings.warn(f"{metric} not in the data; skipped")
+            continue
+        groups = [g[metric].dropna().to_numpy(float)
+                  for _, g in df.groupby("condition", observed=True)]
+        groups = [g for g in groups if len(g) >= 2]
+        row = dict(metric=metric, n_conditions=len(groups), n_cells=sum(map(len, groups)),
+                   F=np.nan, p_anova=np.nan)
+        if len(groups) >= 2 and np.ptp(np.concatenate(groups)) > 0:
+            out = stats.f_oneway(*groups)
+            row.update(F=out.statistic, p_anova=out.pvalue)
+        rows.append(row)
+    res = pd.DataFrame(rows)
+    res["p_anova_adj"] = _adjust(res["p_anova"], p_adjust)
+    return res
+
+
+def pairwise_mannwhitney(df, metrics, pairs, p_adjust="holm", scope="metric"):
+    """Pairwise two-sided Mann-Whitney U tests on cells, with p-value correction.
+
+    One row per metric x pair (condition, baseline).
+    U         : Mann-Whitney U of `condition` (n_cells * n_cells_baseline / 2
+                means no difference; larger = condition tends to be higher)
+    direction : "higher" / "lower" / "equal": condition vs baseline
+    p_mw      : raw p-value
+    p_adj     : corrected with `p_adjust` (a statsmodels multipletests method:
+                "holm", "bonferroni", "fdr_bh", ...) over the comparisons of
+                each metric (scope="metric", the usual post-hoc family) or over
+                all metrics x comparisons together (scope="all").
+    """
+    if scope not in ("metric", "all"):
+        raise ValueError('scope must be "metric" or "all"')
+    rows = []
+    for metric in metrics:
+        if metric not in df.columns:
+            warnings.warn(f"{metric} not in the data; skipped")
+            continue
+        for a, b in pairs:
+            xa = df.loc[df["condition"] == a, metric].dropna().to_numpy(float)
+            xb = df.loc[df["condition"] == b, metric].dropna().to_numpy(float)
+            row = dict(metric=metric, condition=a, baseline=b,
+                       n_cells=len(xa), n_cells_baseline=len(xb),
+                       median=np.median(xa) if len(xa) else np.nan,
+                       median_baseline=np.median(xb) if len(xb) else np.nan,
+                       U=np.nan, direction="", p_mw=np.nan)
+            if len(xa) and len(xb) and np.ptp(np.concatenate([xa, xb])) > 0:
+                out = stats.mannwhitneyu(xa, xb, alternative="two-sided")
+                centre = len(xa) * len(xb) / 2
+                row.update(U=out.statistic, p_mw=out.pvalue,
+                           direction="higher" if out.statistic > centre
+                           else "lower" if out.statistic < centre else "equal")
+            rows.append(row)
+    res = pd.DataFrame(rows)
+    if res.empty:
+        return res
+    if scope == "all":
+        res["p_adj"] = _adjust(res["p_mw"], p_adjust)
+    else:
+        res["p_adj"] = res.groupby("metric", sort=False)["p_mw"].transform(
+            lambda p: _adjust(p, p_adjust))
+    res.attrs["caption"] = (f"Mann–Whitney U on cells, {P_ADJUST_NAMES.get(p_adjust, p_adjust)}-"
+                            f"corrected {'within each metric' if scope == 'metric' else 'over all tests'}")
+    TEST_CAPTIONS["p_adj"] = res.attrs["caption"]
+    return res
+
+
+def plot_significance_heatmap(results, p_col="p_adj", metrics=None, names=None):
+    """Metric x comparison grid of pairwise_mannwhitney results.
+
+    Colour = direction x -log10(corrected p): red = condition higher than its
+    baseline, blue = lower, white = no evidence of a difference. Stars from
+    the corrected p-value.
+    """
+    res = results.copy()
+    res["comparison"] = res["condition"].astype(str) + " vs " + res["baseline"].astype(str)
+    order = [m for m in (metrics or list(dict.fromkeys(res["metric"]))) if m in set(res["metric"])]
+    cols = list(dict.fromkeys(res["comparison"]))
+    sign = res["direction"].map({"higher": 1, "lower": -1}).fillna(0)
+    res["score"] = sign * -np.log10(res[p_col].clip(lower=1e-300))
+    score = res.pivot(index="metric", columns="comparison", values="score").reindex(index=order, columns=cols)
+    p = res.pivot(index="metric", columns="comparison", values=p_col).reindex(index=order, columns=cols)
+    vmax = 4  # colour saturates at p = 1e-4
+
+    with plt.rc_context({**STYLE, "axes.grid": False}):
+        fig, ax = plt.subplots(figsize=(2.6 + 1.25 * score.shape[1], 0.5 * len(order) + 1.6))
+        sns.heatmap(score.clip(-vmax, vmax), cmap="RdBu_r", vmin=-vmax, vmax=vmax, center=0,
+                    linewidths=1.5, linecolor="white", ax=ax,
+                    cbar_kws={"label": "direction × −log10(p adj)", "shrink": 0.8})
+        for r, metric in enumerate(order):
+            for c, comp in enumerate(cols):
+                s = stars(p.loc[metric, comp])
+                if not s:
+                    continue
+                d = score.loc[metric, comp]
+                ink = "white" if abs(d) > 0.6 * vmax else "#111111"
+                sig = s != "ns"
+                ax.text(c + 0.5, r + 0.5, s, ha="center", va="center", color=ink,
+                        **({"fontsize": 13, "fontweight": "bold"} if sig
+                           else {"fontsize": 8, "style": "italic", "alpha": 0.6}))
+        ax.set_yticklabels([pretty(m, names) for m in order], rotation=0)
+        ax.set_xticklabels(cols, rotation=45, ha="right", rotation_mode="anchor")
+        ax.tick_params(length=0)
+        ax.set_xlabel("")
+        ax.set_ylabel("")
+        ax.set_title(f"Pairwise comparisons  ·  {test_caption(p_col)}", pad=10)
+        fig.tight_layout()
+    return fig
+
+
 TEST_CAPTIONS = {
     "q_replicates": "Welch t-test on replicate medians, BH-corrected",
     "q_cells": "Mann–Whitney U on cells, BH-corrected (descriptive)",
     "q_dunnett": "Dunnett's test vs reference on replicate medians, BH over metrics",
     "q_dunnett_cells": "Dunnett's test vs reference on cells, BH over metrics (descriptive)",
+    "p_adj": "Mann–Whitney U on cells, corrected p-values",
 }
 
 
@@ -598,7 +732,8 @@ def plot_superplots(df, metrics, labels=None, log_metrics=(), ncols=4,
             if hasattr(ax, "_brackets"):
                 _draw_brackets(*ax._brackets)
         if results is not None:
-            fig.text(0.5, 0.04 / fig_h, f"* q < 0.05, ** q < 0.01, *** q < 0.001  ·  {test_caption(q_col)}",
+            sym = "p adj" if q_col == "p_adj" else "q"
+            fig.text(0.5, 0.04 / fig_h, f"* {sym} < 0.05, ** {sym} < 0.01, *** {sym} < 0.001  ·  {test_caption(q_col)}",
                      ha="center", va="bottom", fontsize=8, color="#555555")
     return fig
 
