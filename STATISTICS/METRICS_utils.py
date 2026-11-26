@@ -271,34 +271,6 @@ def dunnett_vs_reference(df, res, pairs, level="replicates"):
     return p
 
 
-def omnibus_tests(df, metrics):
-    """Is there any difference between conditions? One row per metric.
-
-    p_anova_replicates : one-way ANOVA on replicate medians.
-    p_kruskal_cells    : Kruskal-Wallis on cells (descriptive).
-    """
-    rows = []
-    for metric in metrics:
-        if metric not in df.columns:
-            continue
-        groups = [g[metric].dropna() for _, g in df.groupby("condition", observed=True)]
-        rep_groups = [g.groupby("replicate")[metric].median().dropna()
-                      for _, g in df.groupby("condition", observed=True)]
-        row = dict(metric=metric)
-        row["p_kruskal_cells"] = (stats.kruskal(*groups).pvalue
-                                  if sum(len(g) > 0 for g in groups) >= 2 else np.nan)
-        row["p_anova_replicates"] = (stats.f_oneway(*rep_groups).pvalue
-                                     if all(len(g) >= 2 for g in rep_groups) else np.nan)
-        rows.append(row)
-    res = pd.DataFrame(rows)
-    for p in ("p_anova_replicates", "p_kruskal_cells"):
-        ok = res[p].notna()
-        res[p.replace("p_", "q_")] = np.nan
-        if ok.any():
-            res.loc[ok, p.replace("p_", "q_")] = multipletests(res.loc[ok, p], method="fdr_bh")[1]
-    return res
-
-
 P_ADJUST_NAMES = {
     "holm": "Holm", "bonferroni": "Bonferroni", "fdr_bh": "Benjamini–Hochberg",
     "fdr_by": "Benjamini–Yekutieli", "sidak": "Šidák", "holm-sidak": "Holm–Šidák",
@@ -514,20 +486,6 @@ STAR_STYLE = dict(fontsize=15, fontweight="bold", color="#111111")
 NS_STYLE = dict(fontsize=9, style="italic", color="#888888")
 
 
-def _headroom(ax, log, fraction=0.16):
-    """Extend the top of the y axis by `fraction` of its span; return the y
-    position for the stars (middle of the added band)."""
-    lo, hi = ax.get_ylim()
-    if log:
-        llo, lhi = np.log10(lo), np.log10(hi)
-        new = lhi + (lhi - llo) * fraction
-        ax.set_ylim(lo, 10 ** new)
-        return 10 ** (lhi + (new - lhi) * 0.45)
-    new = hi + (hi - lo) * fraction
-    ax.set_ylim(lo, new)
-    return hi + (new - hi) * 0.45
-
-
 BRACKET_IN = 0.27      # height of one bracket level, in inches
 
 
@@ -738,128 +696,6 @@ def plot_superplots(df, metrics, labels=None, log_metrics=(), ncols=4,
     return fig
 
 
-def plot_pairwise_matrices(results, metrics=None, conditions=None, q_col="q_replicates",
-                           names=None, ncols=4):
-    """One small condition x condition matrix per metric.
-
-    Cell (row A, column B) = Cliff's delta of A vs B (red: A higher than B),
-    with stars from the q-value; blank = pair not compared. Shows every
-    pairwise comparison at once, also for many conditions.
-    """
-    res = results
-    metrics = [m for m in (metrics or list(dict.fromkeys(res["metric"]))) if m in set(res["metric"])]
-    if conditions is None:
-        conditions = list(dict.fromkeys(list(res["baseline"].astype(str)) + list(res["condition"].astype(str))))
-    conditions = [str(c) for c in conditions]
-    n = len(conditions)
-    pos = {c: i for i, c in enumerate(conditions)}
-    ncols = min(ncols, len(metrics))
-    nrows = int(np.ceil(len(metrics) / ncols))
-    cell = 0.48 if n > 3 else 0.62
-    side = cell * n + 1.2
-    show_numbers = n <= 6
-    with plt.rc_context({**STYLE, "axes.grid": False}):
-        fig, axes = plt.subplots(nrows, ncols, figsize=(side * ncols + 1.2, side * nrows + 0.6),
-                                 squeeze=False)
-        im = None
-        for ax, metric in zip(axes.flat, metrics):
-            M = np.full((n, n), np.nan)
-            Q = np.full((n, n), np.nan)
-            for _, r in res[res["metric"] == metric].iterrows():
-                a, b = pos.get(str(r["condition"])), pos.get(str(r["baseline"]))
-                if a is None or b is None:
-                    continue
-                d = r["cliffs_delta"]
-                # keep the lower triangle: row = later condition
-                if a > b:
-                    M[a, b], Q[a, b] = d, r[q_col]
-                else:
-                    M[b, a], Q[b, a] = -d, r[q_col]
-            used_rows = [i for i in range(n) if np.isfinite(M[i]).any()]
-            used_cols = [j for j in range(n) if np.isfinite(M[:, j]).any()]
-            if not used_rows:
-                ax.axis("off")
-                continue
-            sub = M[np.ix_(used_rows, used_cols)]
-            subq = Q[np.ix_(used_rows, used_cols)]
-            im = ax.imshow(sub, cmap="RdBu_r", vmin=-1, vmax=1, aspect="equal")
-            for (y, x), d in np.ndenumerate(sub):
-                if not np.isfinite(d):
-                    continue
-                st = stars(subq[y, x])
-                ink = "white" if abs(d) > 0.6 else "#111111"
-                if st and st != "ns":
-                    if show_numbers:
-                        ax.text(x, y - 0.17, f"{d:+.2f}", ha="center", va="center", fontsize=7, color=ink)
-                    ax.text(x, y + (0.2 if show_numbers else 0.05), st, ha="center", va="center",
-                            fontsize=11, fontweight="bold", color=ink)
-                elif show_numbers:
-                    ax.text(x, y, f"{d:+.2f}", ha="center", va="center", fontsize=7,
-                            color=ink, alpha=0.6)
-            ax.set_xticks(range(len(used_cols)))
-            ax.set_xticklabels([conditions[j] for j in used_cols], rotation=40, ha="right", fontsize=8)
-            ax.set_yticks(range(len(used_rows)))
-            ax.set_yticklabels([conditions[i] for i in used_rows], fontsize=8)
-            ax.set_xticks(np.arange(-0.5, len(used_cols)), minor=True)
-            ax.set_yticks(np.arange(-0.5, len(used_rows)), minor=True)
-            ax.grid(which="minor", color="white", linewidth=2)
-            ax.tick_params(which="both", length=0)
-            for sp in ax.spines.values():
-                sp.set_visible(False)
-            ax.set_title(pretty(metric, names), fontsize=10)
-        for ax in list(axes.flat)[len(metrics):]:
-            ax.axis("off")
-        fig.tight_layout(rect=(0, 0, 0.93, 0.96))
-        if im is not None:
-            cax = fig.add_axes([0.945, 0.25, 0.012, 0.5])
-            cb = fig.colorbar(im, cax=cax)
-            cb.set_label("Cliff's δ (row vs column)", fontsize=8)
-            cb.outline.set_visible(False)
-        fig.text(0.5, 0.995, f"All pairwise comparisons  ·  stars: {test_caption(q_col)}",
-                 ha="center", va="top", fontsize=13, fontweight="bold")
-    return fig
-
-
-def plot_effect_heatmap(results, q_col="q_replicates", metrics=None, names=None):
-    """Cliff's delta per metric x comparison, with significance stars."""
-    res = results.copy()
-    res["comparison"] = res["condition"].astype(str) + " vs " + res["baseline"].astype(str)
-    order = metrics or list(dict.fromkeys(res["metric"]))
-    order = [m for m in order if m in set(res["metric"])]
-    cols = list(dict.fromkeys(res["comparison"]))
-    delta = res.pivot(index="metric", columns="comparison", values="cliffs_delta").reindex(index=order, columns=cols)
-    q = res.pivot(index="metric", columns="comparison", values=q_col).reindex(index=order, columns=cols)
-
-    with plt.rc_context({**STYLE, "axes.grid": False}):
-        fig, ax = plt.subplots(figsize=(2.6 + 1.25 * delta.shape[1], 0.5 * len(order) + 1.6))
-        sns.heatmap(delta, cmap="RdBu_r", vmin=-1, vmax=1, center=0, linewidths=1.5,
-                    linecolor="white", cbar_kws={"label": "Cliff's δ (condition vs baseline)",
-                                                 "shrink": 0.8}, ax=ax)
-        for r, metric in enumerate(order):
-            for c, comp in enumerate(cols):
-                d = delta.loc[metric, comp]
-                if pd.isna(d):
-                    continue
-                ink = "white" if abs(d) > 0.6 else "#111111"
-                s = stars(q.loc[metric, comp])
-                if s and s != "ns":
-                    ax.text(c + 0.5, r + 0.36, f"{d:+.2f}", ha="center", va="center",
-                            fontsize=8, color=ink)
-                    ax.text(c + 0.5, r + 0.72, s, ha="center", va="center",
-                            fontsize=13, fontweight="bold", color=ink)
-                else:
-                    ax.text(c + 0.5, r + 0.5, f"{d:+.2f}", ha="center", va="center",
-                            fontsize=8, color=ink, alpha=0.75)
-        ax.set_yticklabels([pretty(m, names) for m in order], rotation=0)
-        ax.set_xticklabels(cols, rotation=45, ha="right", rotation_mode="anchor")
-        ax.tick_params(length=0)
-        ax.set_xlabel("")
-        ax.set_ylabel("")
-        ax.set_title(f"Effect size  ·  stars: {test_caption(q_col)}", pad=10)
-        fig.tight_layout()
-    return fig
-
-
 # =====================================================
 # 5. EXPRESSION LEVEL
 # =====================================================
@@ -876,17 +712,3 @@ def expression_correlation(df, metrics, expr_col="nucleus_mean_intensity"):
             row[str(cond)] = stats.spearmanr(g[metric], g[expr_col]).statistic if len(g) >= 5 else np.nan
         rows.append(row)
     return pd.DataFrame(rows).set_index("metric").round(2)
-
-
-def expression_matched(df, expr_col="nucleus_mean_intensity", quantiles=(0.05, 0.95)):
-    """Keep only cells whose expression lies in the range shared by all conditions.
-
-    The shared range is from the highest lower quantile to the lowest upper
-    quantile across conditions. Returns the filtered table and the range.
-    """
-    q = df.groupby("condition", observed=True)[expr_col].quantile(list(quantiles)).unstack()
-    lo, hi = q.iloc[:, 0].max(), q.iloc[:, 1].min()
-    if lo >= hi:
-        raise ValueError("The conditions' expression ranges do not overlap: "
-                         "an expression-matched comparison is impossible.")
-    return df[df[expr_col].between(lo, hi)].copy(), (lo, hi)
