@@ -27,8 +27,9 @@ from statsmodels.stats.multitest import multipletests
 
 from METRICS_utils import (  # noqa: F401  (re-exported for the notebook)
     Path, load_conditions, design_table, check_design, apply_min_foci,
-    missing_table, compare_metrics, comparison_pairs, plot_superplots,
-    stars, pretty, DISPLAY_NAMES, STYLE, STAR_STYLE, NS_STYLE,
+    missing_table, comparison_pairs, pairwise_mannwhitney, plot_superplots,
+    stars, pretty, test_caption, DISPLAY_NAMES, STYLE, STAR_STYLE, NS_STYLE,
+    P_ADJUST_NAMES, _adjust,
 )
 
 
@@ -301,7 +302,7 @@ def plot_correlation_circle(loadings, pca, pcs=("PC1", "PC2"), names=None, min_l
 
 
 # =====================================================
-# 4. CENTROIDS AND PCA SCATTER
+# 4. PCA SCATTER
 # =====================================================
 
 def _resample(arrays, rng):
@@ -570,63 +571,6 @@ def multivariate_tests(scores, Z, pairs, n_perm=9999, seed=0):
     return res[["comparison", "level", "n", "F", "R2", "p", "q", "p_min", "p_permdisp"]]
 
 
-def centroid_distances(scores, Z, reference, n_boot=2000, confidence=0.95, seed=0):
-    """Distance of each condition's centroid from the reference centroid in the
-    full z-scored feature space, with a hierarchical-bootstrap CI.
-
-    Unit: standard deviations (root of the summed squared standardised
-    differences over all features). Uses all features, not only PC1-PC2.
-    """
-    cols = list(Z.columns)
-    S = pd.concat([scores[["condition", "replicate"]], Z.loc[scores.index]], axis=1)
-    boots = bootstrap_centroids(S, cols, n_boot=n_boot, seed=seed)
-    ref_c, ref_b = boots[reference]
-    half = (1 - confidence) / 2
-    rows = []
-    for cond, (c, b) in boots.items():
-        if cond == reference:
-            continue
-        d_boot = np.linalg.norm(b - ref_b, axis=1)
-        diff = c - ref_c
-        top = np.argsort(-np.abs(diff))[:3]
-        rows.append(dict(condition=cond, distance=float(np.linalg.norm(diff)),
-                         ci_low=float(np.quantile(d_boot, half)),
-                         ci_high=float(np.quantile(d_boot, 1 - half)),
-                         main_features=", ".join(f"{cols[i]} ({diff[i]:+.2f})" for i in top)))
-    return pd.DataFrame(rows).sort_values("distance").reset_index(drop=True)
-
-
-def plot_centroid_distances(dist, reference, palette, mv=None):
-    """Distance from the reference centroid with CI; stars from PERMANOVA q."""
-    with plt.rc_context({**STYLE, "axes.grid.axis": "x"}):
-        fig, ax = plt.subplots(figsize=(7.2, 0.45 * len(dist) + 1.5))
-        y = np.arange(len(dist))[::-1]
-        for yi, (_, r) in zip(y, dist.iterrows()):
-            c = palette[r["condition"]]
-            ax.plot([r["ci_low"], r["ci_high"]], [yi, yi], color=c, linewidth=3,
-                    solid_capstyle="round", alpha=0.6, zorder=2)
-            ax.scatter(r["distance"], yi, s=110, color=c, edgecolor="black", linewidths=1.1, zorder=3)
-            if mv is not None:
-                sel = mv[(mv["comparison"] == f"{r['condition']} vs {reference}")]
-                level = "replicates" if (sel["level"] == "replicates").any() else "cells"
-                q = sel.loc[sel["level"] == level, "q"]
-                s = stars(q.iloc[0]) if len(q) else ""
-                if s:
-                    ax.text(r["ci_high"], yi, f"  {s}", va="center", ha="left",
-                            **(NS_STYLE if s == "ns" else {**STAR_STYLE, "fontsize": 13}))
-        ax.set_yticks(y)
-        ax.set_yticklabels(dist["condition"])
-        ax.set_ylim(-0.7, len(dist) - 0.3)
-        ax.tick_params(axis="y", length=0)
-        ax.set_xlim(left=0)
-        ax.set_xlim(right=ax.get_xlim()[1] * 1.12)
-        ax.set_xlabel(f"distance from {reference} centroid (SD units, all features)")
-        ax.set_title(f"How different is each condition from {reference}?", pad=10)
-        sns.despine(ax=ax, left=True)
-        fig.tight_layout()
-    return fig
-
-
 # =====================================================
 # 6. OUTLIERS
 # =====================================================
@@ -757,9 +701,14 @@ def _chi2(table):
                 p_fisher=p_fisher)
 
 
-def chi_squared_tests(scores, pairs, cluster="cluster"):
+def chi_squared_tests(scores, pairs, cluster="cluster", p_adjust="holm"):
     """Chi-squared test of condition x cluster: overall (all conditions) and
-    for each (condition, baseline) pair, with BH q-values over the pairs.
+    for each (condition, baseline) pair.
+
+    p     : raw p-value
+    p_adj : p of the pairwise tests corrected over the pairs with `p_adjust`
+            (a statsmodels multipletests method: "holm", "bonferroni",
+            "fdr_bh", ...). The overall test is a single test, not corrected.
 
     Every cell is an observation, so with several replicates per condition
     this is a cell-level (descriptive) test. Cramér's V is the effect size
@@ -778,11 +727,11 @@ def chi_squared_tests(scores, pairs, cluster="cluster"):
                      **_chi2(tab)})
     res = pd.DataFrame(rows)
     pair = res["baseline"].notna() if "baseline" in res else pd.Series(False, index=res.index)
-    res["q"] = np.nan
-    ok = pair & res["p"].notna()
-    if ok.any():
-        res.loc[ok, "q"] = multipletests(res.loc[ok, "p"], method="fdr_bh")[1]
-    res["sig"] = res["q"].where(pair, res["p"]).map(stars)
+    res["p_adj"] = np.nan
+    res.loc[pair, "p_adj"] = _adjust(res.loc[pair, "p"], p_adjust)
+    res["sig"] = res["p_adj"].where(pair, res["p"]).map(stars)
+    res.attrs["caption"] = (f"Chi-squared test on cells, "
+                            f"{P_ADJUST_NAMES.get(p_adjust, p_adjust)}-corrected over the comparisons")
     return res
 
 
@@ -798,10 +747,11 @@ def chi_squared_residuals(scores, cluster="cluster"):
     return (obs - exp) / np.sqrt(exp * (1 - r) * (1 - c))
 
 
-def cluster_fraction_tests(scores, pairs, cluster="cluster"):
+def cluster_fraction_tests(scores, pairs, cluster="cluster", p_adjust="holm"):
     """Replicate-level test: % of cells in each cluster per replicate, then
     Welch's t-test of these percentages between conditions (needs >= 2
-    replicates per condition). BH q-values over all pairs x clusters."""
+    replicates per condition). p_adj: corrected with `p_adjust` over all
+    pairs x clusters."""
     frac = (pd.crosstab([scores["condition"], scores["replicate"]], scores[cluster],
                         normalize="index") * 100)
     rows = []
@@ -815,10 +765,7 @@ def cluster_fraction_tests(scores, pairs, cluster="cluster"):
                          "pct_mean": a.mean(), "pct_mean_baseline": b.mean(),
                          "difference_pct": a.mean() - b.mean(), "p_replicates": p})
     res = pd.DataFrame(rows)
-    res["q_replicates"] = np.nan
-    ok = res["p_replicates"].notna()
-    if ok.any():
-        res.loc[ok, "q_replicates"] = multipletests(res.loc[ok, "p_replicates"], method="fdr_bh")[1]
+    res["p_adj"] = _adjust(res["p_replicates"], p_adjust)
     return frac, res
 
 
