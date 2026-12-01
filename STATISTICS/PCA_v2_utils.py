@@ -634,7 +634,7 @@ def plot_outliers(scores, pca, flags, pcs=("PC1", "PC2"), palette=None):
 
 
 # =====================================================
-# 7. K-MEANS CLUSTERS AND CHI-SQUARED
+# 7. K-MEANS CLUSTERS AND FISHER TESTS
 # =====================================================
 
 def kmeans_clusters(scores, columns, k=2, seed=0, k_range=range(2, 7)):
@@ -686,87 +686,50 @@ def cluster_counts(scores, cluster="cluster", by="condition"):
     return counts, pct
 
 
-def _chi2(table):
-    """Chi-squared test of independence on a contingency table (2D array)."""
-    table = np.asarray(table, dtype=float)
-    table = table[table.sum(axis=1) > 0][:, table.sum(axis=0) > 0]
-    if min(table.shape) < 2:
-        return dict(chi2=np.nan, dof=0, p=np.nan, cramers_v=np.nan, min_expected=np.nan,
-                    p_fisher=np.nan)
-    chi2, p, dof, expected = stats.chi2_contingency(table, correction=False)
-    n = table.sum()
-    v = np.sqrt(chi2 / (n * (min(table.shape) - 1)))
-    p_fisher = stats.fisher_exact(table)[1] if table.shape == (2, 2) else np.nan
-    return dict(chi2=chi2, dof=dof, p=p, cramers_v=v, min_expected=expected.min(),
-                p_fisher=p_fisher)
+def fisher_tests(scores, pairs, cluster="cluster", p_adjust="fdr_bh"):
+    """Fisher's exact test of the % of cells in each cluster, for each
+    (condition, baseline) pair.
 
+    For every pair and cluster, a 2 x 2 table (condition / baseline x in the
+    cluster / not) is tested. With 2 clusters the two tables give the same
+    test, so only the first cluster is tested.
 
-def chi_squared_tests(scores, pairs, cluster="cluster", p_adjust="holm"):
-    """Chi-squared test of condition x cluster: overall (all conditions) and
-    for each (condition, baseline) pair.
-
-    p     : raw p-value
-    p_adj : p of the pairwise tests corrected over the pairs with `p_adjust`
-            (a statsmodels multipletests method: "holm", "bonferroni",
-            "fdr_bh", ...). The overall test is a single test, not corrected.
+    pct, pct_baseline : % of the cells of the condition / baseline in the cluster
+    odds_ratio        : odds of being in the cluster, condition vs baseline
+                        (> 1 = the condition puts more cells in it)
+    p_fisher          : raw two-sided p-value
+    p_adj             : corrected with `p_adjust` (default "fdr_bh",
+                        Benjamini-Hochberg) over all pairs x clusters
 
     Every cell is an observation, so with several replicates per condition
-    this is a cell-level (descriptive) test. Cramér's V is the effect size
-    (0.1 small, 0.3 medium, 0.5 large). With a 2 x 2 table, Fisher's exact
-    p is also given; use it when `min_expected` < 5.
+    this is a cell-level (descriptive) test.
     """
-    rows = []
-    conds = list(scores["condition"].cat.categories)
-    if len(conds) > 2:
-        rows.append({"comparison": "all conditions",
-                     **_chi2(pd.crosstab(scores["condition"], scores[cluster]))})
-    for cond, base in pairs:
-        g = scores[scores["condition"].isin([cond, base])]
-        tab = pd.crosstab(g["condition"].astype(str), g[cluster])
-        rows.append({"comparison": f"{cond} vs {base}", "condition": cond, "baseline": base,
-                     **_chi2(tab)})
-    res = pd.DataFrame(rows)
-    pair = res["baseline"].notna() if "baseline" in res else pd.Series(False, index=res.index)
-    res["p_adj"] = np.nan
-    res.loc[pair, "p_adj"] = _adjust(res.loc[pair, "p"], p_adjust)
-    res["sig"] = res["p_adj"].where(pair, res["p"]).map(stars)
-    res.attrs["caption"] = (f"Chi-squared test on cells, "
-                            f"{P_ADJUST_NAMES.get(p_adjust, p_adjust)}-corrected over the comparisons")
-    return res
-
-
-def chi_squared_residuals(scores, cluster="cluster"):
-    """Adjusted standardised residuals of the condition x cluster table.
-    |value| > 2 marks the cells (condition, cluster) that drive a significant
-    chi-squared: positive = more cells than expected, negative = fewer."""
-    obs = pd.crosstab(scores["condition"], scores[cluster]).astype(float)
-    n = obs.to_numpy().sum()
-    r = obs.sum(axis=1).to_numpy()[:, None] / n
-    c = obs.sum(axis=0).to_numpy()[None, :] / n
-    exp = n * r * c
-    return (obs - exp) / np.sqrt(exp * (1 - r) * (1 - c))
-
-
-def cluster_fraction_tests(scores, pairs, cluster="cluster", p_adjust="holm"):
-    """Replicate-level test: % of cells in each cluster per replicate, then
-    Welch's t-test of these percentages between conditions (needs >= 2
-    replicates per condition). p_adj: corrected with `p_adjust` over all
-    pairs x clusters."""
-    frac = (pd.crosstab([scores["condition"], scores["replicate"]], scores[cluster],
-                        normalize="index") * 100)
+    clusters = list(scores[cluster].cat.categories)
+    tested = clusters[:1] if len(clusters) == 2 else clusters
     rows = []
     for cond, base in pairs:
-        for cl in frac.columns:
-            a = frac.loc[cond, cl] if cond in frac.index.get_level_values(0) else pd.Series(dtype=float)
-            b = frac.loc[base, cl] if base in frac.index.get_level_values(0) else pd.Series(dtype=float)
-            p = stats.ttest_ind(a, b, equal_var=False).pvalue if min(len(a), len(b)) >= 2 else np.nan
+        a = scores.loc[scores["condition"] == cond, cluster]
+        b = scores.loc[scores["condition"] == base, cluster]
+        for cl in tested:
+            ia, ib = int((a == cl).sum()), int((b == cl).sum())
+            if len(a) and len(b):
+                odds, p = stats.fisher_exact([[ia, len(a) - ia], [ib, len(b) - ib]])
+            else:
+                odds, p = np.nan, np.nan
             rows.append({"cluster": cl, "condition": cond, "baseline": base,
-                         "n_rep": len(a), "n_rep_baseline": len(b),
-                         "pct_mean": a.mean(), "pct_mean_baseline": b.mean(),
-                         "difference_pct": a.mean() - b.mean(), "p_replicates": p})
+                         "n_cells": len(a), "n_cells_baseline": len(b),
+                         "n_in_cluster": ia, "n_in_cluster_baseline": ib,
+                         "pct": 100 * ia / len(a) if len(a) else np.nan,
+                         "pct_baseline": 100 * ib / len(b) if len(b) else np.nan,
+                         "odds_ratio": odds, "p_fisher": p})
     res = pd.DataFrame(rows)
-    res["p_adj"] = _adjust(res["p_replicates"], p_adjust)
-    return frac, res
+    res["difference_pct"] = res["pct"] - res["pct_baseline"]
+    res["p_adj"] = _adjust(res["p_fisher"], p_adjust)
+    res["sig"] = res["p_adj"].map(stars)
+    res.attrs["caption"] = (f"Fisher's exact test on cells, "
+                            f"{P_ADJUST_NAMES.get(p_adjust, p_adjust)}-corrected over "
+                            f"the comparisons x clusters")
+    return res
 
 
 def cluster_palette(clusters):
@@ -809,14 +772,18 @@ def plot_clusters(scores, pca, cluster="cluster", pcs=("PC1", "PC2"), palette=No
     return fig
 
 
-def plot_cluster_composition(scores, cluster="cluster", chi=None, frac=None):
+def plot_cluster_composition(scores, cluster="cluster", tests=None, replicates=True):
     """Stacked bars: % of cells in each cluster, per condition (left) and, if
-    there are several replicates, per replicate (right). Chi-squared stars
-    (vs the baseline) are written above the condition bars."""
+    there are several replicates, per replicate (right, descriptive).
+    Fisher stars from `tests` (vs the baseline): with 2 clusters above the
+    condition bars; with more, next to the cluster segment (significant only)."""
     clusters = list(scores[cluster].cat.categories)
     cpal = cluster_palette(clusters)
     counts, pct = cluster_counts(scores, cluster)
-    show_rep = frac is not None and scores.groupby("condition", observed=True)["replicate"].nunique().max() > 1
+    show_rep = replicates and scores.groupby("condition", observed=True)["replicate"].nunique().max() > 1
+    if show_rep:
+        frac = pd.crosstab([scores["condition"], scores["replicate"]], scores[cluster],
+                           normalize="index") * 100
     with plt.rc_context(STYLE):
         widths = [max(2.2, 0.9 * len(pct))] + ([max(3, 0.45 * len(frac))] if show_rep else [])
         fig, axes = plt.subplots(1, len(widths), figsize=(sum(widths) + 2.4, 4.2),
@@ -842,12 +809,21 @@ def plot_cluster_composition(scores, cluster="cluster", chi=None, frac=None):
 
         _stack(axes[0], pct, [f"{c}\nn = {counts.loc[c, 'total']}" for c in pct.index])
         axes[0].set_title("Cells per cluster", pad=8)
-        if chi is not None and "condition" in chi:
+        if tests is not None and len(tests):
             pos = {c: i for i, c in enumerate(pct.index.astype(str))}
-            for r in chi.dropna(subset=["condition"]).itertuples():
-                if r.condition in pos:
-                    style = NS_STYLE if r.sig == "ns" else STAR_STYLE
-                    axes[0].text(pos[r.condition], 104, r.sig, ha="center", va="center", **style)
+            per_segment = len(clusters) > 2
+            for r in tests.itertuples():
+                cond = str(r.condition)
+                if cond not in pos:
+                    continue
+                style = NS_STYLE if r.sig == "ns" else STAR_STYLE
+                if not per_segment:
+                    axes[0].text(pos[cond], 104, r.sig, ha="center", va="center", **style)
+                elif r.sig != "ns":
+                    i = clusters.index(r.cluster)
+                    y = pct.loc[r.condition, clusters[:i]].sum() + pct.loc[r.condition, r.cluster] / 2
+                    axes[0].text(pos[cond] + 0.38, y, r.sig, ha="left", va="center",
+                                 fontsize=8, **{k: v for k, v in style.items() if k != "fontsize"})
         if show_rep:
             labels = [f"{c}\n{r}" for c, r in frac.index]
             _stack(axes[1], frac, labels)
