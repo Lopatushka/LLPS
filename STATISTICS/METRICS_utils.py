@@ -5,8 +5,10 @@ replicate (one row per cell, written by agg.py).
 
 Statistics follow the SuperPlot approach (Lord et al., J Cell Biol 2020):
 cells from one replicate are not independent, so the test that decides
-significance is done on replicate medians (n = number of replicates). The
-cell-level test is reported too, but only as a descriptive value.
+significance is done on the means of replicates (n = number of replicates):
+`friedman_tests` (does any condition differ?) and `replicate_tests` (each
+condition vs the reference, Dunnett). Same method as the DNA fiber project.
+Cell-level tests are descriptive only.
 """
 
 from itertools import combinations
@@ -361,6 +363,188 @@ def pairwise_mannwhitney(df, metrics, pairs, p_adjust="holm", scope="metric"):
     return res
 
 
+# ----- Tests on the means of replicates (same method as the DNA fiber project) -----
+
+def replicate_means(df, metric, stat="mean"):
+    """Replicate x condition table: the mean (or median) of the cells of each replicate."""
+    return (df.dropna(subset=[metric])
+              .groupby(["replicate", "condition"], observed=True)[metric]
+              .agg(stat).unstack("condition"))
+
+
+def friedman_tests(df, metrics, stat="mean", p_adjust="fdr_bh", n_resamples=99_999, seed=0):
+    """Friedman test on the means of replicates: does ANY condition differ?
+
+    Conditions are ranked inside each replicate, so shifts of a whole replicate
+    (day) don't matter. Only replicates that contain every condition are used.
+    One row per metric.
+
+    p_friedman     : p-value from permuting the conditions inside the replicates
+                     (the chi-square approximation is poor for few replicates)
+    p_friedman_adj : corrected over the metrics with `p_adjust`
+    Kendall_W      : agreement of the ranking between replicates, from 0 (none)
+                     to 1 (same order of conditions in every replicate)
+    """
+    rows = []
+    for metric in metrics:
+        if metric not in df.columns:
+            warnings.warn(f"{metric} not in the data; skipped")
+            continue
+        wide = replicate_means(df, metric, stat).reindex(columns=df["condition"].cat.categories)
+        wide = wide.dropna()
+        n, k = wide.shape
+        row = dict(metric=metric, n_conditions=k, n_replicates=n,
+                   Chi2=np.nan, Kendall_W=np.nan, p_friedman=np.nan)
+        if n >= 2 and k >= 2:
+            ranks = stats.rankdata(wide.to_numpy(float), axis=1)
+            centre = n * (k + 1) / 2
+            # With fixed ranks inside the replicates, the statistic only depends on this sum
+            spread = np.sum((ranks.sum(axis=0) - centre) ** 2)
+            largest = n * np.sum((ranks - (k + 1) / 2) ** 2)
+            if largest > 0:
+                rng = np.random.default_rng(seed)
+                sums = sum(rng.permuted(np.tile(r, (n_resamples, 1)), axis=1) for r in ranks)
+                extreme = np.sum(np.sum((sums - centre) ** 2, axis=1) >= spread - 1e-9)
+                row.update(Kendall_W=spread / largest, Chi2=n * (k - 1) * spread / largest,
+                           p_friedman=(extreme + 1) / (n_resamples + 1))
+        rows.append(row)
+    res = pd.DataFrame(rows)
+    res["p_friedman_adj"] = _adjust(res["p_friedman"], p_adjust)
+    return res
+
+
+def replicate_tests(df, metrics, reference, stat="mean", correction="dunnett",
+                    alpha=0.05, seed=0):
+    """Each condition vs `reference` on the means of replicates (n = replicates).
+
+    Model, per metric: log(replicate mean) = condition + replicate. The replicate
+    term removes day-to-day shifts that affect all conditions alike (with two
+    conditions this is the paired t-test on log means); the log turns
+    differences into fold changes. Replicate IDs must therefore mean the same
+    experiment in every condition.
+
+    One row per metric x condition:
+    mean, mean_baseline : mean of the replicate means
+    fold                : condition / reference (geometric mean over replicates)
+    ci_low, ci_high     : confidence interval of `fold` (simultaneous for
+                          "dunnett", per comparison otherwise)
+    p_raw, p_adj        : t-test p-value, and corrected over the conditions of
+                          the metric with `correction` ("dunnett", "holm",
+                          "fdr_bh", "bonferroni" or None)
+    same_direction      : all replicates change in the same direction
+    F, p_F              : F-test "does any condition differ" of the same model
+    """
+    rows = []
+    for metric in metrics:
+        if metric not in df.columns:
+            warnings.warn(f"{metric} not in the data; skipped")
+            continue
+        wide = replicate_means(df, metric, stat)
+        if reference not in wide.columns:
+            raise ValueError(f"reference {reference!r} has no values for {metric}")
+        others = [c for c in df["condition"].cat.categories if c in wide.columns and c != reference]
+        long = wide[[reference, *others]].stack().dropna()
+        reps = long.index.get_level_values(0).to_numpy()
+        conds = long.index.get_level_values(1).to_numpy()
+        k = len(others)
+        first = len(rows)
+        for c in others:
+            ratio = (wide[c] / wide[reference]).dropna()
+            up, down = (ratio > 1).all(), (ratio < 1).all()
+            rows.append(dict(
+                metric=metric, condition=c, baseline=reference,
+                n_rep=int(wide[c].notna().sum()), n_rep_baseline=int(wide[reference].notna().sum()),
+                n_cells=int(df.loc[df["condition"] == c, metric].notna().sum()),
+                n_cells_baseline=int(df.loc[df["condition"] == reference, metric].notna().sum()),
+                mean=wide[c].mean(), mean_baseline=wide[reference].mean(),
+                fold=np.nan, ci_low=np.nan, ci_high=np.nan, direction="",
+                same_direction=bool(len(ratio) and (up or down)),
+                t=np.nan, df=np.nan, p_raw=np.nan, p_adj=np.nan, F=np.nan, p_F=np.nan))
+        if k == 0:
+            continue
+        if (long <= 0).any():
+            warnings.warn(f"{metric}: a replicate mean is <= 0, no test on the log scale")
+            continue
+
+        # Design matrix: intercept, replicates (blocks), conditions vs reference
+        y = np.log(long.to_numpy(float))
+        block = np.column_stack([np.ones(len(y))] +
+                                [(reps == r).astype(float) for r in pd.unique(reps)[1:]])
+        X = np.hstack([block, np.column_stack([(conds == c).astype(float) for c in others])])
+        if np.linalg.matrix_rank(X) < X.shape[1]:
+            raise ValueError(f"{metric}: some conditions share no replicate with the reference; "
+                             "use the same replicate IDs across conditions")
+        beta = np.linalg.lstsq(X, y, rcond=None)[0]
+        effect = beta[-k:]
+        dof = len(y) - X.shape[1]
+        rss = float(np.sum((y - X @ beta) ** 2))
+        se = t = p = p_adj = crit = np.full(k, np.nan)
+        F = p_F = np.nan
+        if dof >= 1 and rss > 1e-20:
+            cov = np.linalg.inv(X.T @ X)[-k:, -k:]
+            se = np.sqrt(rss / dof * np.diag(cov))
+            t = effect / se
+            p = 2 * stats.t.sf(np.abs(t), dof)
+            rss0 = float(np.sum((y - block @ np.linalg.lstsq(block, y, rcond=None)[0]) ** 2))
+            F = (rss0 - rss) / k / (rss / dof)
+            p_F = float(stats.f.sf(F, k, dof))
+            crit = stats.t.ppf(1 - alpha / 2, dof)
+            if correction == "dunnett" and k > 1:
+                # max |t| over the comparisons, which are correlated through the reference
+                corr = cov / np.sqrt(np.outer(np.diag(cov), np.diag(cov)))
+                mvt = stats.multivariate_t(shape=corr, df=dof, seed=seed)
+                p_adj = np.array([
+                    1 - mvt.cdf(np.full(k, abs(v)), lower_limit=np.full(k, -abs(v)),
+                                maxpts=200_000, random_state=np.random.default_rng(seed))
+                    for v in t])
+                p_adj = np.clip(p_adj, p, 1)
+                crit = np.quantile(np.abs(mvt.rvs(400_000, random_state=seed)).max(axis=1), 1 - alpha)
+            elif correction in ("dunnett", None):
+                p_adj = p
+            else:
+                p_adj = multipletests(p, method=correction)[1]
+        low, high = np.exp(effect - crit * se), np.exp(effect + crit * se)
+        for i in range(k):
+            rows[first + i].update(
+                fold=np.exp(effect[i]), ci_low=low[i], ci_high=high[i],
+                direction="higher" if effect[i] > 0 else "lower" if effect[i] < 0 else "equal",
+                t=t[i], df=dof, p_raw=p[i], p_adj=p_adj[i], F=F, p_F=p_F)
+    name = {"dunnett": "Dunnett-corrected", None: "uncorrected"}.get(
+        correction, f"{P_ADJUST_NAMES.get(correction, correction)}-corrected")
+    TEST_CAPTIONS["p_adj"] = f"each condition vs {reference} on replicate {stat}s, {name}"
+    return pd.DataFrame(rows)
+
+
+def replicate_consistency(df, metrics, reference):
+    """Cliff's delta vs the reference inside every replicate (descriptive).
+
+    The stars are Mann-Whitney tests on the cells of that replicate,
+    Holm-corrected over its conditions. They mean "different in this
+    experiment", not "reproducible".
+    """
+    rows = []
+    others = [c for c in df["condition"].cat.categories if c != reference]
+    for metric in metrics:
+        for rep, sub in df.groupby("replicate"):
+            ref = sub.loc[sub["condition"] == reference, metric].dropna()
+            part = []
+            for c in others:
+                x = sub.loc[sub["condition"] == c, metric].dropna()
+                ok = len(x) and len(ref)
+                part.append(dict(metric=metric, condition=c, replicate=f"rep {rep}",
+                                 cliffs_delta=cliffs_delta(x, ref),
+                                 p_mw=stats.mannwhitneyu(x, ref).pvalue if ok else np.nan))
+            part = pd.DataFrame(part)
+            part["p_adj"] = _adjust(part["p_mw"], "holm")
+            rows.append(part)
+    res = pd.concat(rows, ignore_index=True)
+    res["text"] = [f"{d:+.2f} {stars(p)}" if pd.notna(d) else ""
+                   for d, p in zip(res["cliffs_delta"], res["p_adj"])]
+    wide = res.pivot(index=["metric", "condition"], columns="replicate", values="text")
+    order = pd.MultiIndex.from_product([metrics, others], names=["metric", "condition"])
+    return res.drop(columns="text"), wide.reindex(order)
+
+
 def plot_significance_heatmap(results, p_col="p_adj", metrics=None, names=None):
     """Metric x comparison grid of pairwise_mannwhitney results.
 
@@ -549,13 +733,13 @@ def _draw_brackets(ax, items, log):
 
 def plot_superplots(df, metrics, labels=None, log_metrics=(), ncols=4,
                     height=3.4, results=None, q_col="q_replicates", title=None,
-                    names=None, show_ns="auto"):
+                    names=None, show_ns="auto", stat="median"):
     """SuperPlot grid: one panel per metric.
 
     grey shape : distribution of all cells of the condition (violin)
     small dots : cells, coloured by replicate (by condition if one replicate)
-    big dots   : replicate medians (black edge)
-    black bar  : mean of the replicate medians; error bar = SD between replicates
+    big dots   : replicate medians, or means with stat="mean" (black edge)
+    black bar  : mean of the big dots; error bar = SD between replicates
     brackets   : one bracket per comparison in `results` (condition vs its
                  baseline), stacked above the data, with the q-value as stars:
                  * < 0.05, ** < 0.01, *** < 0.001; ns in grey (hidden with
@@ -624,7 +808,7 @@ def plot_superplots(df, metrics, labels=None, log_metrics=(), ncols=4,
                     c = colour(cond, rep)
                     ax.scatter(i + off + rng.uniform(-0.09, 0.09, len(vals)), vals, s=9,
                                color=c, alpha=0.45, linewidths=0, zorder=1)
-                    med = np.median(vals)
+                    med = np.mean(vals) if stat == "mean" else np.median(vals)
                     rep_medians.append(med)
                     ax.scatter(i + off, med, s=70, color=c, edgecolor="black",
                                linewidths=1, zorder=4)
@@ -693,6 +877,73 @@ def plot_superplots(df, metrics, labels=None, log_metrics=(), ncols=4,
             sym = "p adj" if q_col == "p_adj" else "q"
             fig.text(0.5, 0.04 / fig_h, f"* {sym} < 0.05, ** {sym} < 0.01, *** {sym} < 0.001  ·  {test_caption(q_col)}",
                      ha="center", va="bottom", fontsize=8, color="#555555")
+    return fig
+
+
+def plot_fold_changes(df, results, metrics, stat="mean", ncols=4, names=None):
+    """Fold change vs the reference: one panel per metric, one row per condition.
+
+    coloured dots  : ratio condition / reference inside each replicate
+    black dot, line: mean fold change and its confidence interval, from
+                     `replicate_tests`; a line that doesn't cross 1 is significant
+    number         : p_adj
+    """
+    metrics = [m for m in metrics if m in set(results["metric"])]
+    reference = results["baseline"].iloc[0]
+    replicates = sorted(df["replicate"].unique(), key=str)
+    palette = dict(zip(replicates, sns.color_palette("colorblind", len(replicates))))
+    ncols = min(ncols, len(metrics))
+    nrows = int(np.ceil(len(metrics) / ncols))
+    n_cond = results["condition"].nunique()
+    with plt.rc_context({**STYLE, "axes.grid.axis": "x"}):
+        fig, axes = plt.subplots(nrows, ncols, squeeze=False,
+                                 figsize=(3.9 * ncols, nrows * (1.1 + 0.42 * n_cond) + 0.3))
+        for ax, metric in zip(axes.flat, metrics):
+            res = results[results["metric"] == metric].reset_index(drop=True)
+            wide = replicate_means(df, metric, stat)
+            ax.axvline(1, color="#777777", linewidth=1, linestyle=(0, (4, 3)), zorder=1)
+            for y, r in res.iterrows():
+                ratio = wide[r["condition"]] / wide[reference]
+                for j, rep in enumerate(replicates):
+                    if rep in ratio.index:
+                        ax.scatter(ratio[rep], y + 0.22 + 0.07 * (j - (len(replicates) - 1) / 2),
+                                   s=26, color=palette[rep], linewidths=0, zorder=2)
+                ax.plot([r["ci_low"], r["ci_high"]], [y, y], color="#111111", linewidth=1.5, zorder=3)
+                ax.scatter(r["fold"], y, s=36, color="#111111", zorder=4)
+                if pd.notna(r["p_adj"]):
+                    sig = r["p_adj"] < 0.05
+                    ax.text(1.02, y, "<0.001" if r["p_adj"] < 0.001 else ">0.99" if r["p_adj"] > 0.99
+                            else f"{r['p_adj']:.2g}",
+                            transform=ax.get_yaxis_transform(), va="center", fontsize=8,
+                            fontweight="bold" if sig else "normal",
+                            color="#111111" if sig else "#888888")
+            ax.text(1.02, -0.75, "p adj", transform=ax.get_yaxis_transform(), va="center",
+                    fontsize=8, color="#333333")
+            ax.set_xscale("log")
+            ax.autoscale_view()
+            lo, hi = ax.get_xlim()
+            ticks = (2.0 ** np.arange(-8, 9) if hi / lo > 8
+                     else np.array([0.25, 0.35, 0.5, 0.7, 1, 1.5, 2, 3, 4]) if hi / lo > 2.2
+                     else np.arange(0.2, 3.01, 0.2 if hi - lo > 0.5 else 0.1 if hi - lo > 0.2 else 0.05))
+            ax.set_xticks([v for v in ticks if lo <= v <= hi])
+            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.3g}"))
+            ax.xaxis.set_minor_locator(plt.NullLocator())
+            ax.set_xlim(lo, hi)
+            ax.set_yticks(range(len(res)), res["condition"])
+            ax.set_ylim(len(res) - 0.4, -0.6)
+            ax.tick_params(axis="y", length=0)
+            ax.set_title(pretty(metric, names), pad=12)
+            ax.set_xlabel(f"fold change vs {reference}")
+            sns.despine(ax=ax, left=True)
+        for ax in list(axes.flat)[len(metrics):]:
+            ax.axis("off")
+        handles = [plt.Line2D([], [], marker="o", linestyle="", markersize=6, color=c, label=f"Replicate {r}")
+                   for r, c in palette.items()]
+        handles.append(plt.Line2D([], [], marker="o", color="#111111", markersize=6, label="mean, 95 % CI"))
+        h = fig.get_figheight()
+        fig.legend(handles=handles, loc="upper center", ncol=len(handles), frameon=False,
+                   bbox_to_anchor=(0.5, 1))
+        fig.tight_layout(rect=(0, 0, 1, 1 - 0.3 / h), w_pad=2, h_pad=1.5)
     return fig
 
 

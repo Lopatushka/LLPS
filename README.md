@@ -164,15 +164,13 @@ overwritten (`MFI_nuclei_1.csv`, `_2`, ...).
 ### `STATISTICS/` — condition comparison
 
 ## **`METRICS.ipynb`** + `METRICS_utils.py` - **per-metric comparison of conditions**:
-- SuperPlots (cells coloured by replicate, replicate
-  medians)
-- Welch t-test on replicate medians (cell-level Mann–Whitney as
-  descriptive)
-- median ratio with hierarchical-bootstrap 95 % CI
-- Cliff's delta
-- Benjamini–Hochberg FDR over all metrics × comparisons
-- effect-size heatmap
-- expression-level check (Spearman with `nucleus_mean_intensity`, expression-matched re-analysis).
+- tests on the **means of replicates** (n = experiments), as in the DNA fiber project:
+  Friedman test, then log(mean) = condition + replicate with Dunnett's correction vs the reference
+- SuperPlots (cells coloured by replicate, replicate means)
+- fold changes vs the reference with 95 % CI
+- significance heatmap
+- each replicate separately: Cliff's delta and cell-level Mann–Whitney (descriptive)
+- expression-level check (test and Spearman with `nucleus_mean_intensity`).
   
 The `data` list has one entry per condition ×
 biological replicate (`condition`, `replicate`, `path`); at least 3 replicates
