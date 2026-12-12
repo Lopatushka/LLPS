@@ -952,8 +952,8 @@ def plot_replicate_heatmap(per_replicate, metrics=None, names=None):
 
     One block per condition, one column per replicate, one row per metric.
     Colour = Cliff's delta vs the reference inside that replicate (red = higher,
-    blue = lower). Stars = Mann-Whitney on the cells of that replicate,
-    Holm-corrected over its conditions; cells without stars are not significant.
+    blue = lower). Number = Mann-Whitney p-value on the cells of that replicate,
+    Holm-corrected over its conditions; bold with stars if < 0.05.
     Descriptive: an effect is reproducible only if a block has one colour.
     """
     res = per_replicate
@@ -964,7 +964,7 @@ def plot_replicate_heatmap(per_replicate, metrics=None, names=None):
     with plt.rc_context({**STYLE, "axes.grid": False}):
         fig, axes = plt.subplots(
             1, len(conditions) + 1, squeeze=False, layout="constrained",
-            figsize=(2.8 + 0.62 * len(reps) * len(conditions), 0.42 * len(order) + 1.7),
+            figsize=(2.8 + 0.68 * len(reps) * len(conditions), 0.46 * len(order) + 1.7),
             width_ratios=[len(reps)] * len(conditions) + [0.25])
         cax = axes[0, -1]
         for k, (ax, cond) in enumerate(zip(axes[0], conditions)):
@@ -976,11 +976,15 @@ def plot_replicate_heatmap(per_replicate, metrics=None, names=None):
                         cbar_kws={"label": "Cliff's delta vs reference", "extend": "both"} if k == 0 else None)
             for r, metric in enumerate(order):
                 for c, rep in enumerate(reps):
-                    s = stars(p.loc[metric, rep])
-                    if s and s != "ns":
-                        ink = "white" if abs(delta.loc[metric, rep]) > 0.6 * vmax else "#111111"
-                        ax.text(c + 0.5, r + 0.55, s, ha="center", va="center", color=ink,
-                                fontsize=12, fontweight="bold")
+                    q = p.loc[metric, rep]
+                    if pd.isna(q):
+                        continue
+                    sig = q < 0.05
+                    text = "<0.001" if q < 0.001 else f"{q:.3f}" if q < 0.1 else f"{q:.2f}"
+                    ink = "white" if abs(delta.loc[metric, rep]) > 0.6 * vmax else "#111111"
+                    ax.text(c + 0.5, r + 0.5, f"{text}\n{stars(q)}" if sig else text,
+                            ha="center", va="center", color=ink, linespacing=0.95,
+                            fontsize=8.5 if sig else 8, fontweight="bold" if sig else "normal")
             ax.set_title(str(cond), pad=8)
             ax.set_xticklabels(reps, rotation=0)
             ax.set_yticks(np.arange(len(order)) + 0.5 if k == 0 else [])
@@ -989,8 +993,8 @@ def plot_replicate_heatmap(per_replicate, metrics=None, names=None):
             ax.tick_params(length=0)
             ax.set_xlabel("")
             ax.set_ylabel("")
-        fig.suptitle("Each replicate separately  ·  * < 0.05, ** < 0.01, *** < 0.001, "
-                     "Mann–Whitney U on cells of one replicate, Holm-corrected over the conditions (descriptive)",
+        fig.suptitle("Each replicate separately  ·  numbers: p adj, Mann–Whitney U on cells of one replicate, "
+                     "Holm-corrected over the conditions (descriptive)  ·  * < 0.05, ** < 0.01, *** < 0.001",
                      fontsize=9, color="#555555")
     return fig
 
